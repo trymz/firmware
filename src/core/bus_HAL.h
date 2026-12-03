@@ -85,6 +85,9 @@ private:
     uint32_t _savedClock = 0;
     bool _timeoutSaved = false;
     uint16_t _savedTimeout = 0;
+    // Set when the lease also owns the board's pin multiplexing (see pin_arbiter.h): on a board
+    // whose sys_i2c pads are shared with a radio, holding the lease must keep the pads on I2C.
+    bool _muxHeld = false;
 };
 
 // Looks for a device on sys_i2c and i2c_bus (order per q.prefer) and leases the bus it answered on.
@@ -167,3 +170,9 @@ bool trylockSysI2CBus();
 // bus only when the requested pins differ from whoever last used it). Returns nullptr if sck,
 // miso or mosi is unset, or if the pins matched the display's bus but the board is headless.
 SPIClass *acquireSPIBus(gpio_num_t sck, gpio_num_t miso, gpio_num_t mosi);
+
+// Drives every configured radio chip-select HIGH so that only one SPI slave is listening, using
+// bruceConfigPins (never hardcoded numbers). `keep` is left untouched (the caller's own CS).
+// Needed before any module starts talking on the shared SPI bus: the SD card, the CC1101, the
+// LoRa and the NRF24 all share SCK/MISO/MOSI on this board family.
+void parkSpiSlaves(gpio_num_t keep = GPIO_NUM_NC);

@@ -1,4 +1,5 @@
 #include "nrf_jammer.h"
+#include "core/pin_arbiter.h"
 #include "core/display.h"
 #include "core/mykeyboard.h"
 #include "nrf_common.h"
@@ -96,7 +97,9 @@ void nrf_jammer() {
         bool safetyTimeoutReached = false;
         unsigned long jamStartMs = millis();
         uint8_t shuffled_idx[124];
-        if (CHECK_NRF_SPI(mode)) {
+        // Re-applied whenever the pads come back from the I2C side: the keyboard traffic
+        // clocks random bytes into the chip, so the carrier settings cannot be trusted after it.
+        auto applyJamProfile = [&]() {
             NRFradio.setPALevel(RF24_PA_MAX);
             NRFradio.startConstCarrier(RF24_PA_MAX, 50);
             NRFradio.setAddressWidth(5);
@@ -110,7 +113,8 @@ void nrf_jammer() {
                     }
                 }
             }
-        }
+        };
+        if (CHECK_NRF_SPI(mode)) { applyJamProfile(); }
 
         drawMainBorder();
 
@@ -180,7 +184,15 @@ void nrf_jammer() {
             } else {
                 ch_idx = hopIndex;
             }
-            if (CHECK_NRF_SPI(mode)) { NRFradio.setChannel(modes[modeIndex].channels[ch_idx]); }
+            {
+                // Held only for this hop's SPI: a keyboard read must never split a transfer, and
+                // check() below has to run outside the guard or it would invert the lock order.
+                PinMuxRadioGuard _hopPins;
+                if (_hopPins.ok() && CHECK_NRF_SPI(mode)) {
+                    if (nrfConsumeConfigRestore()) applyJamProfile();
+                    NRFradio.setChannel(modes[modeIndex].channels[ch_idx]);
+                }
+            }
 
             if (check(NextPress)) {
                 modeIndex++;

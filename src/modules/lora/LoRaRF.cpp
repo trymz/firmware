@@ -128,6 +128,8 @@ bool startLoraRadio(float bandMHz) {
         return false;
     }
 
+    // One SPI slave at a time: deselect the CC1101 and the NRF24 before talking to the LoRa.
+    parkSpiSlaves(gpio_num_t(getLoraCsPin()));
     loraSpi = selectLoraSPIBus();
     clearLoraRadio();
     const int busyPin = (loraRadioVariant == LoRaRadioVariant::SX1262) ? getLoraBusyPin() : GPIO_NUM_NC;

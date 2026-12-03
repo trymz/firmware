@@ -20,5 +20,12 @@ NRF24_MODE nrf_setMode();
 
 bool nrf_start(NRF24_MODE mode);
 
+// Pin multiplexing support (Cardputer ADV: nRF24 CE/CSN sit on the keyboard I2C pads).
+// nrf_start() only brings the chip up; these let the board arbitrate the pads around it.
+void nrfPinMuxPark();     // stop the radio and power it down; the pads may then leave the radio
+void nrfPinMuxRestore();  // the radio got its pads back: re-apply the full configuration
+bool nrfConsumeConfigRestore(); // true once after a restore, so the caller can re-apply its profile
+bool nrfPinMuxReady();    // the chip was brought up at least once
+
 void nrf_info();
 #endif

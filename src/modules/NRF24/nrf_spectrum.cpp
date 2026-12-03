@@ -1,6 +1,7 @@
 #include "nrf_spectrum.h"
 #include "core/display.h"
 #include "core/mykeyboard.h"
+#include "core/pin_arbiter.h"
 #include "core/spectrum_plot.h"
 
 #define CHANNELS 80
@@ -98,23 +99,36 @@ void nrf_spectrum() {
         return;
     }
 
-    NRFradio.setAutoAck(false);
-    NRFradio.disableCRC();       // accept any signal we find
-    NRFradio.setAddressWidth(2); // a reverse engineering tactic (not typically recommended)
-    const uint8_t noiseAddress[][2] = {
-        {0x55, 0x55},
-        {0xAA, 0xAA},
-        {0xA0, 0xAA},
-        {0xAB, 0xAA},
-        {0xAC, 0xAA},
-        {0xAD, 0xAA}
+    // Everything below can be wiped out if the pads are taken away and given back (on boards that
+    // multiplex them with the keyboard I2C bus), so it lives in one place that can be re-applied.
+    auto applyProfile = []() {
+        NRFradio.setAutoAck(false);
+        NRFradio.disableCRC();       // accept any signal we find
+        NRFradio.setAddressWidth(2); // a reverse engineering tactic (not typically recommended)
+        const uint8_t noiseAddress[][2] = {
+            {0x55, 0x55},
+            {0xAA, 0xAA},
+            {0xA0, 0xAA},
+            {0xAB, 0xAA},
+            {0xAC, 0xAA},
+            {0xAD, 0xAA}
+        };
+        for (uint8_t i = 0; i < 6; ++i) { NRFradio.openReadingPipe(i, noiseAddress[i]); }
+        NRFradio.setDataRate(RF24_1MBPS);
     };
-    for (uint8_t i = 0; i < 6; ++i) { NRFradio.openReadingPipe(i, noiseAddress[i]); }
-    NRFradio.setDataRate(RF24_1MBPS);
+    applyProfile();
 
     uint32_t lastFrame = 0, lastRow = 0;
     while (!check(EscPress)) {
-        scanChannels();
+        {
+            // Held for exactly one sweep: a keyboard read can never split a measurement, and the
+            // pads go back between two passes, so Esc is serviced within one pass (~ms).
+            PinMuxRadioGuard pins;
+            if (pins.ok()) {
+                if (nrfConsumeConfigRestore()) applyProfile(); // the I2C side stole the bus since
+                scanChannels();
+            }
+        }
 
         int maxCh = 0;
         for (int i = 0; i < CHANNELS; i++) {

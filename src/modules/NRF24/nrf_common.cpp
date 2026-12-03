@@ -1,6 +1,7 @@
 #include "nrf_common.h"
 #include "../../core/bus_HAL.h"
 #include "../../core/mykeyboard.h"
+#include "../../core/pin_arbiter.h"
 
 RF24 NRFradio(bruceConfigPins.NRF24_bus.io0, bruceConfigPins.NRF24_bus.cs);
 HardwareSerial NRFSerial = HardwareSerial(2); // Uses UART2 for External NRF's
@@ -27,6 +28,84 @@ void nrf_info() {
     while (!check(AnyKeyPress)) { vTaskDelay(pdMS_TO_TICKS(1)); }
 }
 
+// The nRF24 was brought up at least once: only then is it safe to talk to it from another task
+// (pin park/restore), and only then does its register file need protecting.
+static bool nrfRfReady = false;
+// Set when the pads were taken away from the radio and given back: whatever profile the caller had
+// applied is gone, because the I2C traffic clocked random bytes into the chip.
+static bool nrfConfigWasRestored = false;
+
+bool nrfPinMuxReady() { return nrfRfReady; }
+
+bool nrfConsumeConfigRestore() {
+    bool restored = nrfConfigWasRestored;
+    nrfConfigWasRestored = false;
+    return restored;
+}
+
+// Brings the chip up on the pins currently in bruceConfigPins, with no locking of its own: every
+// caller reaches this either through nrf_start() or from the board's pin arbiter, which already
+// owns the pads.
+static bool nrfApplyConfig() {
+    // Only one SPI slave at a time: deselect the CC1101 and the LoRa first.
+    parkSpiSlaves(bruceConfigPins.NRF24_bus.cs);
+    pinMode(bruceConfigPins.NRF24_bus.cs, OUTPUT);
+    digitalWrite(bruceConfigPins.NRF24_bus.cs, HIGH);
+    pinMode(bruceConfigPins.NRF24_bus.io0, OUTPUT);
+    digitalWrite(bruceConfigPins.NRF24_bus.io0, LOW);
+    delay(5); // Let pins settle before SPI traffic
+
+    NRFSPI =
+        acquireSPIBus(bruceConfigPins.NRF24_bus.sck, bruceConfigPins.NRF24_bus.miso, bruceConfigPins.NRF24_bus.mosi);
+    if (!NRFSPI) {
+        Serial.println("No hardware SPI bus available for NRF24, falling back to default SPI");
+        NRFSPI = &SPI;
+    }
+    delay(10);
+
+    if (!NRFradio.begin(
+            NRFSPI,
+            rf24_gpio_pin_t(bruceConfigPins.NRF24_bus.io0),
+            rf24_gpio_pin_t(bruceConfigPins.NRF24_bus.cs)
+        )) {
+        nrfRfReady = false;
+        return false;
+    }
+    nrfRfReady = true;
+    boardPinMuxReport(); // loop task: safe to print here, unlike the input task
+#ifdef ADV_DIAG
+    Serial.printf("[nrf] begin ok, isChipConnected=%d CS=%d CE=%d\n",
+                  NRFradio.isChipConnected() ? 1 : 0,
+                  (int)bruceConfigPins.NRF24_bus.cs,
+                  (int)bruceConfigPins.NRF24_bus.io0);
+#endif
+    return true;
+}
+
+void nrfPinMuxPark() {
+    // Deliberately empty: the I2C side must never issue SPI transfers.
+    //
+    // Parking used to call stopListening()/powerDown() here. That runs on whichever task handed
+    // the pads back - normally the 10 ms input task - while the radio's owner task (jammer,
+    // mousejack, spectrum...) is in the middle of its own SPI transfers on the very same bus.
+    // The two sequences interleave inside the SPI driver and take the firmware down: this is what
+    // made every NRF24 function reboot the board as soon as a key was processed.
+    //
+    // Leaving the chip powered is harmless: CE sits on SDA and the I2C pull-ups hold it HIGH, so
+    // the radio keeps doing whatever it was doing. The owner re-applies its profile when it gets
+    // the pads back (nrfConsumeConfigRestore()).
+}
+
+void nrfPinMuxRestore() {
+    if (!nrfRfReady) return;
+    // Deliberately does NOT touch the SPI bus. This runs on whichever task hands the pads back,
+    // which is usually the 10 ms input task with a 4 KB stack: re-running RF24::begin() there
+    // meant two blocking delays and the whole RF24 init on that small stack, every time a key
+    // interrupt arrived. We only flag that the register file is untrusted; the owner re-applies
+    // its own profile when it sees nrfConsumeConfigRestore(), on the task that can afford it.
+    nrfConfigWasRestored = true;
+}
+
 bool nrf_start(NRF24_MODE mode) {
     bool result = false;
     if (mode == NRF_MODE_DISABLED) return false;
@@ -43,32 +122,15 @@ bool nrf_start(NRF24_MODE mode) {
 
     if (!CHECK_NRF_SPI(mode)) return result;
 
-    // Always re-assert CE LOW and CS HIGH before begin() — these pins
-    // may have been left in an indeterminate state by the previous session,
-    // especially after stopConstCarrier() which can leave CE HIGH internally.
-    pinMode(bruceConfigPins.NRF24_bus.cs, OUTPUT);
-    digitalWrite(bruceConfigPins.NRF24_bus.cs, HIGH);
-    pinMode(bruceConfigPins.NRF24_bus.io0, OUTPUT);
-    digitalWrite(bruceConfigPins.NRF24_bus.io0, LOW);
-    delay(5); // Let pins settle before SPI traffic
-
-    NRFSPI =
-        acquireSPIBus(bruceConfigPins.NRF24_bus.sck, bruceConfigPins.NRF24_bus.miso, bruceConfigPins.NRF24_bus.mosi);
-    if (!NRFSPI) {
-        Serial.println("No hardware SPI bus available for NRF24, falling back to default SPI");
-        NRFSPI = &SPI;
-    }
-    delay(10);
-
-    if (NRFradio.begin(
-            NRFSPI,
-            rf24_gpio_pin_t(bruceConfigPins.NRF24_bus.io0),
-            rf24_gpio_pin_t(bruceConfigPins.NRF24_bus.cs)
-        )) {
-        result = true;
-    } else {
+    // On a board whose NRF24 CE/CSN share the sys_i2c pads (Cardputer ADV 3-in-1), this hands the
+    // pads to the radio and restores the chip's configuration if the I2C side used them since.
+    PinMuxRadioGuard pins;
+    if (!pins.ok()) {
+        Serial.println("NRF24: pads busy, not starting");
         return false;
     }
+    result = nrfApplyConfig();
+    if (result) nrfConfigWasRestored = false; // fresh bring-up: the caller applies its own profile
     return result;
 }
 

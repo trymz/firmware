@@ -250,6 +250,8 @@ bool initRfModule(String mode, float frequency) {
             vTaskDelay(10 / portTICK_PERIOD_MS); // cap DC-DC needs a moment
         }
 #endif
+        // One SPI slave at a time: deselect the NRF24 and the LoRa before talking to the CC1101.
+        parkSpiSlaves(bruceConfigPins.CC1101_bus.cs);
         SPIClass *ccSpi = acquireSPIBus(
             bruceConfigPins.CC1101_bus.sck, bruceConfigPins.CC1101_bus.miso, bruceConfigPins.CC1101_bus.mosi
         );

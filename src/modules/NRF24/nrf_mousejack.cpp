@@ -13,6 +13,7 @@
 #include "nrf_mousejack.h"
 #include "core/display.h"
 #include "core/mykeyboard.h"
+#include "core/pin_arbiter.h"
 #include "core/sd_functions.h"
 #include <SD.h>
 #include <globals.h>
@@ -650,24 +651,29 @@ static bool mj_scan() {
     }
 
     // Configure promiscuous mode
-    NRFradio.setAutoAck(false);
-    NRFradio.disableCRC();
-    NRFradio.setAddressWidth(2);
-    NRFradio.setDataRate(RF24_2MBPS);
-    NRFradio.setPayloadSize(32);
-    NRFradio.setRetries(0, 0);
-    NRFradio.flush_rx();
-    NRFradio.flush_tx();
+    // Configure promiscuous mode. Re-applied whenever the pads come back from the I2C side:
+    // the keyboard traffic clocks arbitrary bytes into the chip and destroys this profile.
+    auto applyMjScanProfile = [&]() {
+        NRFradio.setAutoAck(false);
+        NRFradio.disableCRC();
+        NRFradio.setAddressWidth(2);
+        NRFradio.setDataRate(RF24_2MBPS);
+        NRFradio.setPayloadSize(32);
+        NRFradio.setRetries(0, 0);
+        NRFradio.flush_rx();
+        NRFradio.flush_tx();
 
-    const uint8_t noiseAddress[][2] = {
-        {0x55, 0x55},
-        {0xAA, 0xAA},
-        {0xA0, 0xAA},
-        {0xAB, 0xAA},
-        {0xAC, 0xAA},
-        {0xAD, 0xAA}
+        const uint8_t noiseAddress[][2] = {
+            {0x55, 0x55},
+            {0xAA, 0xAA},
+            {0xA0, 0xAA},
+            {0xAB, 0xAA},
+            {0xAC, 0xAA},
+            {0xAD, 0xAA}
+        };
+        for (uint8_t i = 0; i < 6; i++) { NRFradio.openReadingPipe(i, noiseAddress[i]); }
     };
-    for (uint8_t i = 0; i < 6; i++) { NRFradio.openReadingPipe(i, noiseAddress[i]); }
+    applyMjScanProfile();
 
     mj_drawScanScreen(0, true);
 
@@ -683,20 +689,28 @@ static bool mj_scan() {
                 break;
             }
 
-            NRFradio.setChannel(ch);
-            NRFradio.startListening();
+            {
+                // One channel dwell under the pad lock: never split a receive burst, and let the
+                // keyboard have the pads between two channels (check() runs outside).
+                PinMuxRadioGuard _dwellPins;
+                if (_dwellPins.ok()) {
+                    if (nrfConsumeConfigRestore()) applyMjScanProfile();
+                    NRFradio.setChannel(ch);
+                    NRFradio.startListening();
 
-            for (int tries = 0; tries < SCAN_TRIES_PER_CH; tries++) {
-                delayMicroseconds(SCAN_DWELL_US);
+                    for (int tries = 0; tries < SCAN_TRIES_PER_CH; tries++) {
+                        delayMicroseconds(SCAN_DWELL_US);
 
-                if (NRFradio.available()) {
-                    uint8_t rxBuf[32];
-                    NRFradio.read(rxBuf, sizeof(rxBuf));
-                    mj_fingerprint(rxBuf, 32, ch);
+                        if (NRFradio.available()) {
+                            uint8_t rxBuf[32];
+                            NRFradio.read(rxBuf, sizeof(rxBuf));
+                            mj_fingerprint(rxBuf, 32, ch);
+                        }
+                    }
+
+                    NRFradio.stopListening();
                 }
             }
-
-            NRFradio.stopListening();
 
             // Refresh display periodically
             if (millis() - lastRefresh > 200 || mj_targetCount != lastDrawnCount) {

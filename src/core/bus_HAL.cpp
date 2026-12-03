@@ -1,5 +1,6 @@
 #include "bus_HAL.h"
 #include "core/configPins.h"
+#include "core/pin_arbiter.h"
 #include "globals.h"
 #include "soc/soc_caps.h"
 #include <esp32-hal-periman.h>
@@ -292,6 +293,7 @@ struct I2CLeaseAccess {
         return lease;
     }
     static void setFound(I2CLease &lease, bool found) { lease._found = found; }
+    static void setMuxHeld(I2CLease &lease) { lease._muxHeld = true; }
 };
 
 I2CLease::I2CLease(I2CLease &&other) noexcept { *this = std::move(other); }
@@ -308,6 +310,8 @@ I2CLease &I2CLease::operator=(I2CLease &&other) noexcept {
     _savedClock = other._savedClock;
     _timeoutSaved = other._timeoutSaved;
     _savedTimeout = other._savedTimeout;
+    _muxHeld = other._muxHeld;
+    other._muxHeld = false;
     other._wire = nullptr;
     other._bus = I2CBusId::None;
     other._found = false;
@@ -344,6 +348,10 @@ void I2CLease::setTimeOut(uint16_t ms) {
 
 void I2CLease::release() {
     if (_wire == nullptr) return;
+    if (_muxHeld) {
+        boardPinMuxReleaseI2C();
+        _muxHeld = false;
+    }
     if (_bus == I2CBusId::Sys) {
         if (_clockSaved) _wire->setClock(_savedClock);
         if (_timeoutSaved) _wire->setTimeOut(_savedTimeout);
@@ -364,12 +372,17 @@ static I2CLease leaseSys() {
     // A board hook (e.g. Nesso N1) lent the sys controller to the user bus: sys_i2c is unusable
     // until that lease ends, and its adapter would deadlock on the lock the hook holds.
     if (userIsBoard && userRefs > 0) return I2CLease();
-    return I2CLeaseAccess::make(
+    // On a board that multiplexes the sys_i2c pads with a radio, holding the pads on I2C for the
+    // whole lease keeps paged multi-transaction protocols (RFID, PMIC) atomic against the radio.
+    const bool muxHeld = boardPinMuxAcquireI2C();
+    I2CLease lease = I2CLeaseAccess::make(
         I2CBusId::Sys,
         getSysI2CBus(),
         (int8_t)bruceConfigPins.sys_i2c.sda,
         (int8_t)bruceConfigPins.sys_i2c.scl
     );
+    if (muxHeld) I2CLeaseAccess::setMuxHeld(lease);
+    return lease;
 }
 
 I2CLease i2cLeasePins(int8_t sda, int8_t scl) {
@@ -469,6 +482,9 @@ bool checkAndRecoverSysI2CBus() {
     if (sda < 0 || scl < 0) return false; // board has no sys_i2c
     // A board hook lent the sys controller to the user bus (sys pins are idle by design then).
     if (userIsBoard && userRefs > 0) return false;
+    // A board may multiplex these pads with a radio (Cardputer ADV 3-in-1): the bit-bang below
+    // would fight the radio and end()/begin() the controller behind the arbiter's back.
+    if (!boardPinMuxI2CAllowed()) return false;
 
     static unsigned long sdaLowSinceMs = 0;
     static unsigned long sclLowSinceMs = 0;
@@ -574,6 +590,33 @@ bool checkAndRecoverSysI2CBus() {
     sclLowSinceMs = 0;
     BUSHAL_DBG("[busHAL] sys_i2c recovery complete\n");
     return true;
+}
+
+// A chip select that is also one of the sys_i2c pads must never be driven as a plain GPIO while
+// the I2C controller owns those pads: doing so takes the pad away from Wire1 and kills the bus
+// (on the Cardputer ADV the nRF24 CSN *is* SCL). In that state the I2C pull-ups already hold the
+// line HIGH, which is exactly "deselected", so there is nothing to park.
+static bool pinIsMuxedToI2C(gpio_num_t pin) {
+    if (!boardPinMuxActive() || !boardPinMuxI2CAllowed()) return false;
+    return pin == bruceConfigPins.sys_i2c.sda || pin == bruceConfigPins.sys_i2c.scl;
+}
+
+void parkSpiSlaves(gpio_num_t keep) {
+    // Only the radio chip selects are parked here: the SD card's own driver keeps its CS high
+    // between transactions, and touching it mid-session would fight that driver.
+    const gpio_num_t chipSelects[] = {
+        bruceConfigPins.CC1101_bus.cs,
+        bruceConfigPins.NRF24_bus.cs,
+#if !defined(LITE_VERSION)
+        bruceConfigPins.LoRa_bus.cs,
+#endif
+    };
+    for (gpio_num_t cs : chipSelects) {
+        if (cs == GPIO_NUM_NC || cs < 0 || cs == keep) continue;
+        if (pinIsMuxedToI2C(cs)) continue; // owned by Wire1 right now - leave it alone
+        pinMode(cs, OUTPUT);
+        digitalWrite(cs, HIGH);
+    }
 }
 
 // ---------------- SPI bus arbitration ----------------

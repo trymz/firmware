@@ -1,7 +1,12 @@
+#include "adv_pin_mux.h"
+#include "core/bus_HAL.h"
+#include "modules/rf/rf_utils.h"
+#include "core/pin_arbiter.h"
 #include "core/powerSave.h"
 #include "core/utils.h"
 #include "hal/bright/bright.h"
 #include <Adafruit_TCA8418.h>
+#include <ELECHOUSE_CC1101_SRC_DRV.h>
 #include <Keyboard.h>
 #include <Wire.h>
 #include <interface.h>
@@ -130,19 +135,11 @@ void _setup_gpio() {
     }; // sck,miso,mosi,cs
     // RFID2 (RC522-SPI driver) shares the default SPI port; same cs as CC1101/NRF24
     bruceConfigPins.PN532_bus = {(gpio_num_t)40, (gpio_num_t)39, (gpio_num_t)14, (gpio_num_t)1};
-    // Alt wiring: M5Stack Cap CC1101, shares the default SPI port with the SD card and the cap's
-    // own ST25R3916. https://docs.m5stack.com/en/cap/Cap_CC1101
-#ifdef CAP_CC1101_SS_PIN
-    bruceConfigPins.CC1101_presets = {
-        {"M5 Cap",
-         {bruceConfigPins.outer_bus.sck,
-          bruceConfigPins.outer_bus.miso,
-          bruceConfigPins.outer_bus.mosi,
-          (gpio_num_t)CAP_CC1101_SS_PIN,
-          (gpio_num_t)CAP_CC1101_GDO0_PIN,
-          GPIO_NUM_NC}}
-    };
-#endif
+    // No alt wiring preset is offered on this board. The "M5 Cap" preset drives CC1101 CS on
+    // GPIO5 and GDO0 on GPIO15 -- on a 3-in-1 module those are the LoRa chip select and the CC1101
+    // chip select, and setRFModuleMenu() also applies the preset to NRF24_bus, so picking it
+    // silently breaks all three radios and persists it to /brucePins.conf. Users of this build
+    // configure the module through Config > Pins, which edits one bus at a time.
 
     //    Keyboard.begin();
     pinMode(0, INPUT);
@@ -206,8 +203,11 @@ void _post_setup_gpio() {
         bruceConfigPins.mic_bus.type, brucePinsSetupDefaults.mic_bus.type, (int)MIC_TYPE_I2S_MSB
     );
 
-    applyBoardDefault(bruceConfigPins.gps_bus.rx, brucePinsSetupDefaults.gps_bus.rx, (gpio_num_t)15);
-    applyBoardDefault(bruceConfigPins.gps_bus.tx, brucePinsSetupDefaults.gps_bus.tx, (gpio_num_t)13);
+    // GPIO15/13 are the 3-in-1 module's CC1101 CS and GDO0, so the ADV GPS default moves to the
+    // Grove port (RX=1, TX=2) instead. A GPS on Grove and an I2C module on Grove can't be used at
+    // the same time - that limitation is inherent to having a single Grove connector.
+    applyBoardDefault(bruceConfigPins.gps_bus.rx, brucePinsSetupDefaults.gps_bus.rx, (gpio_num_t)1);
+    applyBoardDefault(bruceConfigPins.gps_bus.tx, brucePinsSetupDefaults.gps_bus.tx, (gpio_num_t)2);
     applyBoardDefault(bruceConfigPins.gpsBaudrate, brucePinsSetupDefaults.gpsBaudrate, 115200);
 
     applyBoardDefault(bruceConfigPins.CC1101_bus.sck, brucePinsSetupDefaults.CC1101_bus.sck, (gpio_num_t)40);
@@ -217,26 +217,132 @@ void _post_setup_gpio() {
     applyBoardDefault(
         bruceConfigPins.CC1101_bus.mosi, brucePinsSetupDefaults.CC1101_bus.mosi, (gpio_num_t)14
     );
-    // GPIO13 is the Cardputer ADV GPS TX pin; leave CC1101 CS unassigned by default.
-    applyBoardDefault(bruceConfigPins.CC1101_bus.cs, brucePinsSetupDefaults.CC1101_bus.cs, (gpio_num_t)-1);
-    applyBoardDefault(bruceConfigPins.CC1101_bus.io0, brucePinsSetupDefaults.CC1101_bus.io0, (gpio_num_t)5);
+    // 3-in-1 module wiring: CC1101 CS on 15, GDO0 on 13.
+    applyBoardDefault(bruceConfigPins.CC1101_bus.cs, brucePinsSetupDefaults.CC1101_bus.cs, (gpio_num_t)15);
+    applyBoardDefault(bruceConfigPins.CC1101_bus.io0, brucePinsSetupDefaults.CC1101_bus.io0, (gpio_num_t)13);
 
     applyBoardDefault(bruceConfigPins.NRF24_bus.sck, brucePinsSetupDefaults.NRF24_bus.sck, (gpio_num_t)40);
     applyBoardDefault(bruceConfigPins.NRF24_bus.miso, brucePinsSetupDefaults.NRF24_bus.miso, (gpio_num_t)39);
     applyBoardDefault(bruceConfigPins.NRF24_bus.mosi, brucePinsSetupDefaults.NRF24_bus.mosi, (gpio_num_t)14);
-    applyBoardDefault(bruceConfigPins.NRF24_bus.cs, brucePinsSetupDefaults.NRF24_bus.cs, (gpio_num_t)6);
-    applyBoardDefault(bruceConfigPins.NRF24_bus.io0, brucePinsSetupDefaults.NRF24_bus.io0, (gpio_num_t)4);
+    // 3-in-1 module wiring: nRF24 CSN on 9, CE on 8. Both are also the TCA8418 I2C pads, so the
+    // board-mux arbiter below has to arbitrate them (see adv_pin_mux.cpp / PLAN.md).
+    applyBoardDefault(bruceConfigPins.NRF24_bus.cs, brucePinsSetupDefaults.NRF24_bus.cs, (gpio_num_t)9);
+    applyBoardDefault(bruceConfigPins.NRF24_bus.io0, brucePinsSetupDefaults.NRF24_bus.io0, (gpio_num_t)8);
 
-    pinMode(bruceConfigPins.NRF24_bus.cs, OUTPUT);
-    pinMode(bruceConfigPins.LoRa_bus.cs, OUTPUT);
-    digitalWrite(bruceConfigPins.NRF24_bus.cs, HIGH);
-    digitalWrite(bruceConfigPins.LoRa_bus.cs, HIGH);
+    // Repair a stored configuration that cannot work (two peripherals on one chip select) before
+    // anything reads these pins, then arm the arbiter BEFORE parking the CS: parkSpiSlaves() must
+    // know that GPIO9 is currently SCL, or it would drive it as GPIO and kill the I2C bus.
+    advPinRepairModuleWiring();
+    advPinMuxInit();
+
+    // One unconditional line with the wiring actually in use: the first thing to look at when a
+    // radio reports "not found".
+    Serial.printf(
+        "[m5adv] pins: cc1101 cs=%d gdo0=%d | nrf24 cs=%d ce=%d | lora cs=%d rst=%d dio0=%d | "
+        "sd cs=%d | sys_i2c %d/%d | gps %d/%d | mux=%d\n",
+        (int)bruceConfigPins.CC1101_bus.cs,
+        (int)bruceConfigPins.CC1101_bus.io0,
+        (int)bruceConfigPins.NRF24_bus.cs,
+        (int)bruceConfigPins.NRF24_bus.io0,
+        (int)bruceConfigPins.LoRa_bus.cs,
+        (int)bruceConfigPins.LoRa_bus.io0,
+        (int)bruceConfigPins.LoRa_bus.io2,
+        (int)bruceConfigPins.SDCARD_bus.cs,
+        (int)bruceConfigPins.sys_i2c.sda,
+        (int)bruceConfigPins.sys_i2c.scl,
+        (int)bruceConfigPins.gps_bus.rx,
+        (int)bruceConfigPins.gps_bus.tx,
+        advPinMuxIsActive() ? 1 : 0
+    );
+
+    // Every SPI slave must start deselected: they all share SCK/MISO/MOSI with the SD card.
+    // Pads currently lent to Wire1 are skipped by parkSpiSlaves() itself.
+    parkSpiSlaves(); // CC1101 + NRF24 + LoRa, from bruceConfigPins
+    if (bruceConfigPins.SDCARD_bus.cs != GPIO_NUM_NC && bruceConfigPins.SDCARD_bus.cs >= 0) {
+        pinMode(bruceConfigPins.SDCARD_bus.cs, OUTPUT);
+        digitalWrite(bruceConfigPins.SDCARD_bus.cs, HIGH);
+    }
+
+    // Unconditional one-line proof that the I2C pads survived the chip-select parking: a CS that
+    // is also SCL/SDA (the nRF24 CSN is SCL here) would take the pad away from Wire1 and this
+    // transaction would fail. Rule it out before anything else when the keyboard misbehaves.
+    Wire1.beginTransmission(TCA8418_I2C_ADDR);
+    Serial.printf(
+        "[advpin] I2C self-check after CS parking: %s\n", Wire1.endTransmission() == 0 ? "ok" : "FAILED"
+    );
+
+    // Probe the CC1101 on the module wiring and make it the RF module by default when it answers.
+    // Without this the RF menu can end up on "M5 RF433T/R", whose Spectrum path reads GPIO1 (the
+    // single-pin receiver) and therefore captures nothing, and whose RSSI path refuses with
+    // "only for CC1101 module".
+    {
+        parkSpiSlaves(bruceConfigPins.CC1101_bus.cs);
+        initCC1101once(acquireSPIBus(
+            bruceConfigPins.CC1101_bus.sck,
+            bruceConfigPins.CC1101_bus.miso,
+            bruceConfigPins.CC1101_bus.mosi
+        ));
+        ELECHOUSE_cc1101.Init();
+        // Do not use getCC1101(): it only checks VERSION > 0, so a floating MISO (0xFF) reports a
+        // chip that isn't there. Read the version register and reject the two "no chip" values.
+        const uint8_t cc1101Version = (uint8_t)ELECHOUSE_cc1101.SpiReadStatus(CC1101_VERSION);
+        const bool cc1101Found = (cc1101Version != 0x00 && cc1101Version != 0xFF);
+        if (cc1101Found) ELECHOUSE_cc1101.setSidle();
+        parkSpiSlaves(); // leave every radio CS deselected after the probe
+        Serial.printf(
+            "[m5adv] cc1101 probe: %s (version=0x%02X rfModule=%d)\n",
+            cc1101Found ? "FOUND" : "NOT FOUND",
+            cc1101Version,
+            (int)bruceConfigPins.rfModule
+        );
+        if (cc1101Found && bruceConfigPins.rfModule != CC1101_SPI_MODULE) {
+            bruceConfigPins.setRfModule(CC1101_SPI_MODULE); // persists it
+            Serial.println("[m5adv] rfModule set to CC1101");
+        }
+    }
 
     tca.matrix(7, 8);
     tca.flush();
-    pinMode(11, INPUT);
+    // Pull-up: an open-drain INT from the TCA8418 must never be left floating, or it reads LOW
+    // forever and every input pass looks like a key event.
+    pinMode(11, INPUT_PULLUP);
     attachInterruptArg(digitalPinToInterrupt(11), gpio_isr_handler, nullptr, CHANGE);
     tca.enableInterrupts();
+
+#ifdef ADV_DIAG
+    Serial.println("[advdiag] pins after _post_setup_gpio:");
+    Serial.printf(
+        "[advdiag]  sd=%d sck=%d miso=%d mosi=%d\n",
+        (int)bruceConfigPins.SDCARD_bus.cs,
+        (int)bruceConfigPins.SDCARD_bus.sck,
+        (int)bruceConfigPins.SDCARD_bus.miso,
+        (int)bruceConfigPins.SDCARD_bus.mosi
+    );
+    Serial.printf(
+        "[advdiag]  cc1101 cs=%d gdo0=%d\n",
+        (int)bruceConfigPins.CC1101_bus.cs,
+        (int)bruceConfigPins.CC1101_bus.io0
+    );
+    Serial.printf(
+        "[advdiag]  nrf24  cs=%d ce=%d\n",
+        (int)bruceConfigPins.NRF24_bus.cs,
+        (int)bruceConfigPins.NRF24_bus.io0
+    );
+    Serial.printf(
+        "[advdiag]  lora   cs=%d rst=%d dio0=%d\n",
+        (int)bruceConfigPins.LoRa_bus.cs,
+        (int)bruceConfigPins.LoRa_bus.io0,
+        (int)bruceConfigPins.LoRa_bus.io2
+    );
+    Serial.printf(
+        "[advdiag]  sys_i2c sda=%d scl=%d  gps rx=%d tx=%d  mux=%d\n",
+        (int)bruceConfigPins.sys_i2c.sda,
+        (int)bruceConfigPins.sys_i2c.scl,
+        (int)bruceConfigPins.gps_bus.rx,
+        (int)bruceConfigPins.gps_bus.tx,
+        advPinMuxIsActive() ? 1 : 0
+    );
+#endif
 }
 
 /*********************************************************************
@@ -293,10 +399,15 @@ void InputHandler(void) {
         keyStroke key;
 
         if (kb_interrupt || digitalRead(11) == LOW) {
+            // GPIO8/9 carry both this I2C bus and the nRF24 CE/CSN on the 3-in-1 wiring: keep them
+            // on I2C for the whole drain, and let the board park the radio meanwhile.
+            PinMuxI2CGuard _pinMuxGuard;
+            if (!_pinMuxGuard.ok()) return; // bus not ours (rare timeout): retry next pass
             if (!kb_interrupt && digitalRead(11) == LOW) {
                 detachInterrupt(digitalPinToInterrupt(11));
                 attachInterruptArg(digitalPinToInterrupt(11), gpio_isr_handler, nullptr, CHANGE);
-                Serial.println("Forcing keyboard interrupt, Restoring Interruptions.");
+                // No logging here: this runs on the 4 KB input task, where a vsnprintf through
+                // Serial overflows the stack and trips the canary.
                 kb_interrupt = true;
             }
 
@@ -576,7 +687,10 @@ void _setup_codec_speaker(bool enable) {
     };
     static constexpr const uint8_t disabled_bulk_data[] = {0};
 
-    i2c_bulk_write(&Wire1, ES8311_ADDR, enable ? enabled_bulk_data : disabled_bulk_data);
+    {
+        PinMuxI2CGuard _pinMuxGuard;
+        if (_pinMuxGuard.ok()) i2c_bulk_write(&Wire1, ES8311_ADDR, enable ? enabled_bulk_data : disabled_bulk_data);
+    }
 }
 
 /*********************************************************************
@@ -611,5 +725,8 @@ void _setup_codec_mic(bool enable) {
         0
     };
 
-    i2c_bulk_write(&Wire1, ES8311_ADDR, enable ? enabled_bulk_data : disabled_bulk_data);
+    {
+        PinMuxI2CGuard _pinMuxGuard;
+        if (_pinMuxGuard.ok()) i2c_bulk_write(&Wire1, ES8311_ADDR, enable ? enabled_bulk_data : disabled_bulk_data);
+    }
 }

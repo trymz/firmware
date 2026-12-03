@@ -1,3 +1,7 @@
+> **M5Stack Cardputer ADV + 3-in-1 CC1101 / NRF24L01 / LoRa module:** working support for
+> `dev`, with the full analysis and a reproducible build — see [ADV-3IN1.md](ADV-3IN1.md).
+> Unofficial patch branch, not endorsed by the Bruce maintainers.
+
 ![Bruce Main Menu](./media/pictures/bruce_banner.jpg)
 
 # :shark: Bruce

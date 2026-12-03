@@ -22,8 +22,14 @@ on:
         - "**.ini"
         - "**.json"
         - "**.csv"
-    tags:
-      - "*"
+    # No `tags: ["*"]` trigger on this fork.
+    #
+    # Upstream Bruce publishes a release for every tag: this workflow builds all boards and then
+    # uploads each binary into the release that matches the tag, rewriting its title in the process.
+    # On a fork that silently replaces the hand-made release and its assets. Tags are therefore not
+    # a trigger here; use "Run workflow" (workflow_dispatch) to compile every board on demand -
+    # that path leaves releases untouched, because every publishing step below is guarded by
+    # `github.ref_type == 'tag'`.
   workflow_dispatch:
 
 jobs:

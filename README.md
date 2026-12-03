@@ -1,324 +1,135 @@
-> **M5Stack Cardputer ADV + 3-in-1 CC1101 / NRF24L01 / LoRa module:** working support for
-> `dev`, with the full analysis and a reproducible build — see [ADV-3IN1.md](ADV-3IN1.md).
-> Unofficial patch branch, not endorsed by the Bruce maintainers.
+# Cardputer ADV — 3-in-1 CC1101 / NRF24L01 / LoRa module
 
-![Bruce Main Menu](./media/pictures/bruce_banner.jpg)
+Working support for the **M5Stack Cardputer ADV** with the 3-in-1 sub-GHz / 2.4 GHz module, for
+[Bruce firmware](https://github.com/BruceDevices/firmware) **`dev`**.
 
-# :shark: Bruce
+![M5Stack Cardputer ADV with the 3-in-1 CC1101 + NRF24L01 + LoRa module](media/adv-3in1/module-3in1.jpg)
 
-Bruce is a versatile ESP32 firmware packed with offensive-security tools, built to make Red Team operations fast and portable.
+---
 
-It also supports [M5Stack](https://shop.m5stack.com), [LILYGO](https://lilygo.cc) , [RockBase IoT](https://www.rockbaseiot.com) and [Elecrow](https://www.elecrow.com) products, and works great with the Cardputer, Sticks, M5Cores, T-Decks and T-Embeds.
+## Where this comes from
 
-## :zap: Get Our Official DevKit!
+The module is sold with a firmware and a written guide by **JosephCGS**:
 
-# RF REAPER
+> [JosephCGS/Cardputer-ADV-CC1101-NRF24L01-LoRa](https://github.com/JosephCGS/Cardputer-ADV-CC1101-NRF24L01-LoRa)
 
-**RF REAPER** is our custom PCB devkit, purpose-built for Bruce!
+That repository is the starting point of this work and the only public documentation of the wiring.
+It is acknowledged here as such.
 
-Every major feature works natively, right out of the box. Sub-GHz, NFC/RFID, IR, 2.4GHz(NRF), GPS-ready, and a microSD, all driven by a beefy ESP32-S3 (16MB Flash / 8MB PSRAM). Tons of GPIOs via the AW9523 expander plus Flipper Zero & iButton header compatibility mean you can hack, mod, and build on it endlessly. Want a specific function? Ask us with an issue, we'll check it.
+It was not usable as-is, for reasons that are not a matter of opinion:
 
-👉 **[Buy the RF REAPER and official boards](https://shop.bruce.computer)**
+| | JosephCGS repo | this repo |
+|---|---|---|
+| Firmware base | Bruce **1.16.1** (the `.bin` is named `Bruce1.16.1--m5stack-cardputer.bin`), with `.exe` installers | Bruce **`dev`**, i.e. `1.17`+35 commits |
+| Pin configuration | `-DCC1101_SS_PIN`, `-DNRF24_CE_PIN`, `-DTCA8418_*` in the `.ini` — **these no longer exist** in `dev`, replaced by `bruceConfigPins` + `applyBoardDefault()` | uses the current mechanism |
+| Source code | **none published** | complete, this branch |
+| Updates | none | tracks `dev` |
+| NRF24 Spectrum | **removed** from the build | works |
+| GPIO8/9 sharing | `Wire1.end()` + `pinMode(…, OUTPUT)` around each key read | one arbiter, see below |
 
-**Check our fully open-source hardware too:** https://bruce.computer/boards
+Two consequences follow directly from that table:
 
-More custom devkit boards coming soon! Stay across our communities!
+1. **The guide describes an API that is gone.** In `dev` the pins are no longer `-D` macros but
+   fields of `bruceConfigPins`, applied from `_post_setup_gpio()` through `applyBoardDefault()`.
+   Copying the `.ini` block from the guide does nothing on `dev`.
+2. **The GPIO8/9 handling leaves CSN driven LOW**, which selects the nRF24 permanently and collides
+   its MISO with the SD card and the CC1101 on the shared bus. Removing the Spectrum function is a
+   way to hide that symptom, not to fix it. The analysis is in [ADV-3IN1.md](ADV-3IN1.md).
 
-## :building_construction: How to install
+So this repository was built **from the `dev` branch**, not from the guide, and every function is
+kept — including the ones the vendor build had to drop.
 
-### The easiest way to install Bruce is using our official Web Flasher!
+---
 
-### Check out: https://bruce.computer/flasher
+## The wiring
 
-Alternatively, you can download the latest binary from releases or actions and flash locally using esptool.py
+| Signal | GPIO |
+|---|---|
+| SPI SCK / MISO / MOSI (shared with the SD card) | 40 / 39 / 14 |
+| CC1101 CS / GDO0 | 15 / 13 |
+| NRF24 CS / CE | **9 / 8** |
+| LoRa CS / RST / DIO0 | 5 / 3 / 4 |
+| SD card CS | 12 |
+| TCA8418 keyboard SDA / SCL / INT | **8 / 9** / 11 |
 
-```sh
-esptool.py --port /dev/ttyACM0 write_flash 0x00000 Bruce-<device>.bin
+The problem is in that table: **GPIO8 and GPIO9 are the keyboard I²C bus** (TCA8418, plus the
+ES8311 codec on the same `Wire1`) **and** the nRF24 CE/CSN lines. An ESP32-S3 pad routes one signal
+at a time, so the two roles have to be time-multiplexed.
+
+## What this patch does
+
+- **One arbiter owns GPIO8/9.** Two roles: `I2C` (Wire1 attached, CSN/CE high-Z and pulled HIGH by
+  the bus, radio parked) and `Radio` (Wire1 detached, CSN HIGH / CE LOW, driven by RF24). Ownership
+  is sticky, so switching only happens when the other side actually needs the pads.
+- **Defined rest state.** CSN is latched HIGH *before* the pad goes high-Z, so the radio is never
+  selected while the SD card or the CC1101 is talking.
+- **Per-pass locking.** Radio loops hold the pads for exactly one measurement and release at the
+  pass boundary: a keyboard read never splits a transfer, and Esc is serviced within one pass.
+- **Config re-applied after theft.** I²C clocking corrupts the nRF24 register file, so the radio's
+  owner re-applies its profile when it gets the pads back.
+- **No SPI from the I²C side.** Parking never calls into the RF24 driver from the input task: that
+  was two tasks interleaving transfers on one bus, and it crashed.
+- **Module pin defaults** via `applyBoardDefault()`, inside the TCA8418 branch only, so a classic
+  Cardputer is untouched. GPS moves off 15/13 (the CC1101 pins) to the Grove port.
+- **Self-repair and self-check.** A stored configuration that cannot work is repaired and persisted;
+  the boot log prints the pins actually in use and an I²C self-check; the CC1101 is probed and
+  selected automatically.
+- **No `Serial` from the input task.** It has 4 KB of stack and a single `vsnprintf` overflows it.
+
+Real output from the device:
+
+```
+[advpin] active: NRF24 CS=9 CE=8 share sys_i2c 8/9
+[m5adv] pins: cc1101 cs=15 gdo0=13 | nrf24 cs=9 ce=8 | lora cs=5 rst=3 dio0=4 | sd cs=12 | sys_i2c 8/9 | gps 1/2 | mux=1
+[advpin] I2C self-check after CS parking: ok
+[m5adv] cc1101 probe: FOUND (version=0x14 rfModule=1)
+[advpin] i2c->radio: Wire1 detached (owner=1 depth=0 ho=1 rst=0 to=0)
+[nrf] begin ok, isChipConnected=1 CS=9 CE=8
 ```
 
-**For m5stack devices**
+## Quick start
 
-If you already use M5Launcher to manage your m5stack device, you can install it with OTA
+```sh
+git clone --recursive https://github.com/BruceDevices/firmware.git
+cd firmware
+git checkout 1603cf3c6d3472dfe4bf5af7f0dd2abdf82bcac7
+git submodule update --init --recursive
+git apply /path/to/adv-3in1.patch
+PLATFORMIO_CORE_DIR=$PWD/.platformio pio run -e m5stack-cardputer
+```
 
-Or you can burn it directly from the [m5burner tool](https://docs.m5stack.com/en/download), just search for 'Bruce' (My official builds will be uploaded by "owner" and have photos.) on the device category you want to and click on burn
+Or just use `build.sh` from the release, which does all of it and merges the image.
 
-## :keyboard: Discord Server
+Then flash the merged image at `0x0` and run **one** `Config → System Config → Advanced → Factory
+Reset` — Bruce reads `/brucePins.conf` **from the SD card** when one is mounted, so a stale copy
+overrides the compiled defaults.
 
-Contact us in our [Discord Server](https://discord.gg/WJ9XF9czVT)!
+Full details: [ADV-3IN1.md](ADV-3IN1.md) (failure analysis, design) and [FLASH.md](FLASH.md).
 
-## :bookmark_tabs: Wiki
+## Status — what is and is not proven
 
-For more information on each function supported by Bruce, [read our wiki here](https://wiki.bruce.computer/).
-Also, [read our FAQ](https://wiki.bruce.computer/faq/)
+Verified on real hardware: boot, keyboard, SD card, CC1101 detection and its analyzers, NRF24
+Spectrum / Jammer / MouseJack, and switching between modules without rebooting.
 
-## :computer: List of Features
+Verified off-hardware: the arbiter logic has host unit tests (352 assertions, clean under
+ThreadSanitizer and AddressSanitizer/UBSan), and the firmware boots in
+[emucard-adv](https://github.com/emu-commits/emucard-adv) to the main menu.
 
-<details>
-  <summary><h2>WiFi</h2></summary>
+**Not verified: the LoRa part of the module.** It is untested, on hardware and in emulation.
 
-- [x] Connect to WiFi
-- [x] WiFi AP
-- [x] Disconnect WiFi
-- [x] [WiFi Atks](https://wiki.bruce.computer/features/wifi/#wifi-atks)
-  - [x] [Beacon Spam](https://wiki.bruce.computer/features/wifi/#beacon-spam)
-  - [x] [Target Atk](https://wiki.bruce.computer/features/wifi/#target-atks)
-    - [x] Information
-    - [x] Target Deauth
-    - [x] EvilPortal + Deauth
-  - [x] Deauth Flood (More than one target)
-- [x] [Wardriving](https://wiki.bruce.computer/features/gps/#wardriving)
-- [x] [TelNet](https://wiki.bruce.computer/features/wifi/#telnet)
-- [x] [SSH](https://wiki.bruce.computer/features/wifi/#ssh)
-- [x] [RAW Sniffer](https://wiki.bruce.computer/features/wifi/#raw-sniffer)
-- [x] [TCP Client](https://wiki.bruce.computer/features/wifi/#client-tcp)
-- [x] [TCP Listener](https://wiki.bruce.computer/features/wifi/#listen-tcp)
-- [x] [Evil Portal](https://wiki.bruce.computer/features/wifi/#evil-portal)
-- [x] [Scan Hosts](https://wiki.bruce.computer/features/wifi/#scan-hosts) (with TCP Port scanning)
-- [x] [Responder](https://wiki.bruce.computer/features/wifi/#responder)
-- [x] [Arp Spoofing](https://wiki.bruce.computer/features/wifi/#arp-spoofing)
-- [x] [Arp Poisoning](https://wiki.bruce.computer/features/wifi/#arp-poisoning)
-- [x] [Wireguard Tunneling](https://wiki.bruce.computer/features/wifi/#wireguard-tunneling)
-- [x] Brucegotchi
-  - [x] Pwnagotchi friend
-  - [x] Pwngrid spam faces & names
-    - [x] [Optional] DoScreen a very long name and face
-    - [x] [Optional] Flood uniq peer identifiers
+## License
 
-</details>
+Bruce is distributed under the **GNU Affero General Public License v3.0**, and so is this branch.
+Anyone distributing a binary built from it must also make the corresponding source available. That
+is the point of the license, and it applies to everyone — including vendors who ship a modified
+firmware.
 
-<details>
-  <summary><h2>BLE</h2></summary>
+## Credits
 
-- [x] [BLE Scan](https://wiki.bruce.computer/features/ble/#ble-scan)
-- [x] Bad BLE - Run Ducky scripts, similar to [BadUsb](https://wiki.bruce.computer/features/ble/#badble)
-- [x] BLE Keyboard - Cardputer and T-Deck Only
-- [x] iOS Spam
-- [x] Windows Spam
-- [x] Samsung Spam
-- [x] Android Spam
-- [x] Spam All
-</details>
+- [BruceDevices/firmware](https://github.com/BruceDevices/firmware) — the firmware this patches.
+- [bmorcelli](https://github.com/bmorcelli) — author and maintainer of Bruce.
+- [RocketGod](https://github.com/RocketGod-git) — ProtoPirate RF protocols, shipped in Bruce.
+- [JosephCGS](https://github.com/JosephCGS/Cardputer-ADV-CC1101-NRF24L01-LoRa) — the wiring
+  documentation this work started from, and the module itself.
 
-<details>
-  <summary><h2>RF</h2></summary>
-
-- [x] Scan/Copy
-- [x] [Custom SubGhz](https://wiki.bruce.computer/features/rf/#replay-payloads-like-flipper)
-- [x] Spectrum
-- [x] Jammer Full (sends a full squared wave into output)
-- [x] Jammer Intermittent (sends PWM signal into output)
-- [x] Config
-  - [x] RF TX Pin
-  - [x] RF RX Pin
-  - [x] RF Module
-    - [x] RF433 T/R M5Stack
-    - [x] [CC1101 (Sub-Ghz)](https://wiki.bruce.computer/features/rf/#cc1101)
-  - [x] RF Frequency
-- [x] Replay
-</details>
-
-<details>
-  <summary><h2>RFID</h2></summary>
-
-- [x] Read tag
-- [x] Read 125kHz
-- [x] Clone tag
-- [x] Write NDEF records
-- [x] Amiibolink
-- [x] Chameleon
-- [x] Write data
-- [x] Erase data
-- [x] Save file
-- [x] Load file
-- [x] Config
-  - [x] [RFID Module](https://wiki.bruce.computer/features/rfid/#supported-modules)
-    - [x] PN532
-    - [x] PN532Killer
-- [ ] Emulate tag
-</details>
-
-<details>
-  <summary><h2>IR</h2></summary>
-
-- [x] TV-B-Gone
-- [x] IR Receiver
-- [x] [Custom IR (NEC, NECext, SIRC, SIRC15, SIRC20, Samsung32, RC5, RC5X, RC6)](https://wiki.bruce.computer/features/ir/#replay-payloads-like-flipper)
-- [x] Config - [X] Ir TX Pin - [X] Ir RX Pin
-</details>
-
-<details>
-  <summary><h2>FM</h2></summary>
-
-- [x] [Broadcast standard](https://wiki.bruce.computer/features/fm/#broadcast-standard)
-- [x] [Broadcast reserved](https://wiki.bruce.computer/features/fm/#broadcast-standard)
-- [x] [Broadcast stop](https://wiki.bruce.computer/features/fm/#broadcast-stop)
-- [ ] [FM Spectrum](https://wiki.bruce.computer/features/fm/#fm-spectrum)
-- [ ] [Hijack Traffic Announcements](https://wiki.bruce.computer/features/fm/#hijack-ta)
-- [ ] [Config](https://wiki.bruce.computer/features/fm/#bookmark_tabs-config)
-</details>
-
-<details>
-  <summary><h2>NRF24</h2></summary>
-
-- [x] [NRF24 Jammer](https://wiki.bruce.computer/features/nrf24/)
-- [x] 2.4G Spectrum
-- [ ] Mousejack
-</details>
-
-<details>
-  <summary><h2>Scripts</h2></summary>
-
-- [x] [JavaScript Interpreter](https://wiki.bruce.computer/features/js-interpreter/) [Credits to justinknight93](https://github.com/justinknight93/Doolittle)
-</details>
-
-<details>
-  <summary><h2>Others</h2></summary>
-
-- [x] Mic Spectrum
-- [x] [QRCodes](https://wiki.bruce.computer/features/others/#qrcodes)
-  - [x] Custom
-  - [x] PIX (Brazil bank transfer system)
-- [x] [SD Card Mngr](https://github.com/pr3y/Bruce/wiki/Others#sd-card-mngr)
-  - [x] View image (jpg)
-  - [x] File Info
-  - [x] [Wigle Upload](https://wiki.bruce.computer/features/gps/#how-to-use-wigle)
-  - [x] Play Audio
-  - [x] View File
-- [x] LittleFS Mngr
-- [x] [WebUI](https://wiki.bruce.computer/controlling-device/webui/)
-  - [x] Server Structure
-  - [x] Html
-  - [x] SDCard Mngr
-  - [x] Spiffs Mngr
-- [x] Megalodon
-- [x] [BADUsb (New features, LittleFS and SDCard)](https://wiki.bruce.computer/features/others/#badusb)
-- [x] USB Keyboard - Cardputer and T-Deck Only
-- [x] [iButton](https://wiki.bruce.computer/features/others/#ibutton)
-- [x] LED Control
-</details>
-
-<details>
-  <summary><h2>Wire Tools</h2></summary>
-
-- [x] UART Terminal
-  - [x] Baudrate presets + custom (300..5000000)
-  - [x] Custom RX/TX pins (Config > UART Pins)
-  - [x] Live send/receive terminal
-- [x] I2C Bus
-  - [x] Device scan (0x08-0x77)
-  - [x] Register read/write
-  - [x] 256-byte register dump
-- [x] SPI Bus
-  - [x] JEDEC flash detect
-  - [x] CS-framed HEX console (arbitrary transfers)
-- [x] JTAG Scanner
-  - [x] IDCODE read (TAP reset + DR shift, bit-banged TCK/TMS/TDI/TDO)
-- [x] Multimeter
-  - [x] Continuity: pin <-> pin (A driven LOW, B pulled up) with beeper
-  - [x] Continuity: pin -> GND (internal pull-up) with beeper
-  - [x] Held-pin detection (probe driven by another device, e.g. ADV Grove on CH9329)
-- [x] Serial control: `wire uart|i2c|spi|jtag|cont ...` commands over the serial CLI
-</details>
-
-<details>
-  <summary><h2>Clock</h2></summary>
-
-- [x] RTC Support
-- [x] NTP time adjust
-- [x] Manual adjust
-</details>
-
-<details>
-  <summary><h2>Connect (ESPNOW)</h2></summary>
-
-- [x] Send File
-- [x] Receive File
-- [x] Send Commands
-- [x] Receive Commands
-</details>
-
-<details>
-  <summary><h2>Config</h2></summary>
-
-- [x] Brightness
-- [x] Dim Time
-- [x] Orientation
-- [x] UI Color
-- [x] Boot Sound on/off
-- [x] Clock
-- [x] Sleep
-- [x] Restart
-</details>
-
-## Specific functions per Device, the ones not mentioned here are available to all.
-
-| Device                                                                                                                                                                                      | CC1101 | NRF24 | FM Radio |        PN532         | Mic  | BadUSB | RGB Led | Speaker | Fuel Gauge | LITE_VERSION |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----: | :---: | :------: | :------------------: | :--: | :----: | :-----: | :-----: | :--------: | :----------: |
-| [M5Stack Cardputer](https://shop.m5stack.com/products/m5stack-cardputer-kit-w-m5stamps) (and ADV)                                                                                           |  :ok:  | :ok:  |   :ok:   |         :ok:         | :ok: |  :ok:  |  :ok:   | NS4168  |    :x:     |     :x:      |
-| [M5Stack M5StickC PLUS2](https://shop.m5stack.com/products/m5stickc-plus2-esp32-mini-iot-development-kit)                                                                                   |  :ok:  | :ok:  |   :ok:   |         :ok:         | :ok: | :ok:¹  |   :x:   |  Tone   |    :x:     |     :x:      |
-| [M5Stack M5StickC PLUS](https://shop.m5stack.com/products/m5stickc-plus-esp32-pico-mini-iot-development-kit)                                                                                |  :ok:  | :ok:  |   :ok:   |         :ok:         | :ok: | :ok:¹  |   :x:   |  Tone   |    :x:     |     :x:²     |
-| [M5Stack M5Core BASIC](https://shop.m5stack.com/products/basic-core-iot-development-kit)                                                                                                    |  :ok:  | :ok:  |   :ok:   |         :ok:         | :ok: | :ok:¹  |   :x:   |  Tone   |    :x:     |     :x:      |
-| [M5Stack M5Core2](https://shop.m5stack.com/products/m5stack-core2-esp32-iot-development-kit-v1-1)                                                                                           |  :ok:  | :ok:  |   :ok:   |         :ok:         | :ok: | :ok:¹  |   :x:   |   :x:   |    :x:     |     :x:      |
-| [M5Stack M5CoreS3](https://shop.m5stack.com/products/m5stack-cores3-esp32s3-lotdevelopment-kit)/[SE](https://shop.m5stack.com/products/m5stack-cores3-se-iot-controller-w-o-battery-bottom) |  :ok:  | :ok:  |   :ok:   |         :ok:         | :x:  |  :ok:  |   :x:   |   :x:   |    :x:     |     :x:      |
-| [M5Stack StackChan](https://shop.m5stack.com/products/stackchan-kawaii-co-created-open-source-ai-desktop-robot) (CoreS3 on the robot body)                                                  |  :ok:  | :ok:  |   :ok:   |    ST25R3916 (I2C)   | :x:  |  :ok:  |   :x:   | AW88298 |    :x:     |     :x:      |
-| [JCZN CYD&#x2011;2432S028](https://www.aliexpress.us/item/3256804774970998.html)                                                                                                            |  :ok:  | :ok:  |   :ok:   |         :ok:         | :x:  | :ok:¹  |   :x:   |   :x:   |    :x:     |     :x:²     |
-| [Lilygo T&#x2011;Embed CC1101](https://lilygo.cc/products/t-embed-cc1101)                                                                                                                   |  :ok:  | :ok:  |   :ok:   |         :ok:         | :ok: |  :ok:  |  :ok:   |  :ok:   |    :ok:    |     :x:      |
-| [Lilygo T&#x2011;Embed](https://lilygo.cc/products/t-embed)                                                                                                                                 |  :ok:  | :ok:  |   :ok:   |         :ok:         | :ok: |  :ok:  |  :ok:   |  :ok:   |    :x:     |     :x:      |
-| [Lilygo T-Display-S3](https://lilygo.cc/products/t-display-s3)                                                                                                                              |  :ok:  | :ok:  |   :x:    |         :x:          | :x:  |  :ok:  |   :x:   |   :x:   |    :x:     |     :x:      |
-| [Lilygo T&#x2011;Deck](https://lilygo.cc/products/t-deck) ([and pro](https://lilygo.cc/products/t-deck-plus-1))                                                                             |  :ok:  |  :x:  |   :x:    |         :x:          | :x:  |  :ok:  |   :x:   |   :x:   |    :x:     |     :x:      |
-| [Lilygo T-Watch-S3](https://lilygo.cc/products/t-watch-s3)                                                                                                                                  |  :x:   |  :x:  |   :x:    |         :x:          | :x:  |  :ok:  |   :x:   |   :x:   |    :x:     |     :x:      |
-| [Lilygo T-LoRa Pager](https://lilygo.cc/products/t-lora-pager)                                                                                                                              |  :x:   |  :x:  |   :x:    |         :x:          | :x:  |  :ok:  |   :x:   |   :x:   |    :x:     |     :x:      |
-| [Smoochiee V2](https://www.pcbway.com/project/shareproject/Bruce_PCB_Smoochiee_d6a0284b.html)                                                                                               |  :ok:  | :ok:  |   :x:    |         :ok:         | :x:  |  :ok:  |   :x:   |   :x:   |    :x:     |     :x:      |
-| [ESP32-C5](https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32c5/esp32-c5-devkitc-1/user_guide.html)                                                                           |  :ok:  | :ok:  |   :x:    |         :ok:         | :x:  |  :x:   |   :x:   |   :x:   |    :x:     |     :x:      |
-| [Bruce RF Reaper](https://www.elecrow.com/bruce-pcb-rf-reaper.html)                                                                                                                         |  :ok:  | :ok:  |   :x:    | :ok: but w/ ST25R3916 | :x:  |  :ok:  |  :ok:   |   :x:   |    :ok:    |     :x:      |
-| [Elecrow 24B](https://www.elecrow.com/2-4inch-esp32-miner-lcd-display-2pcs-cryptocurrency-solo-miner-with-1000kh-s-hashrate.html)                                                            |  :ok:  | :ok:  |   :ok:   |         :ok:         | :x:  | :ok:¹  |   :x:   |   :x:   |    :x:     |     :x:²     |
-| [Elecrow 3.5"](https://www.elecrow.com/esp-terminal-with-esp32-3-5-inch-parallel-480x320-tft-capacitive-touch-display-rgb-by-chip-ili9488.html)                                                                                                                                                        |  :ok:  | :ok:  |   :ok:   |         :ok:         | :x:  | :ok:¹  |   :x:   |   :x:   |    :x:     |     :x:²     |
-| [NM-CYD-C5 + RF HAT](https://rockbase.shop/products/nm-cyd-c5-colorful)                                                                                                                         |  :ok:  | :ok:  |   :x:    | :ok: | :x:  |  :ok:  |  :ok:   |   :x:   |    :ok:    |     :x:      |
-| [Waveshare ESP32-C5-Touch-LCD-3.5](https://github.com/waveshareteam/ESP32-C5-Touch-LCD-3.5) |  :x:  | :x:  |   :x:    | :ok: | :ok: |  :x:   |  :x:   |  :ok:   |    :ok:    |     :x:      |
-² CYD have a LITE_VERSION version for Launcher Compatibility
-¹ Core, CYD and StickCs Bad-USB: [here](https://wiki.bruce.computer/features/others/#badusb)
-
-_LITE_VERSION_: TelNet, SSH, WireGuard, ScanHosts, RawSniffer, Brucegotchi, BLEBacon, BLEScan and Interpreter are NOT available for M5Launcher Compatibility
-
-## :sparkles: Why and how does it look?
-
-Bruce stems from a keen observation within the community focused on devices like Flipper Zero. While these devices offered a glimpse into the world of offensive security, there was a palpable sense that something more could be achieved without being that overpriced, particularly with the robust and modular hardware ecosystem provided by ESP32 Devices, Lilygo and M5Stack products.
-
-![Bruce Main Menu](./media/pictures/pic1.png)
-![Bruce on M5Core](./media/pictures/core.png)
-![Bruce on Stick](./media/pictures/stick.png)
-![Bruce on CYD](./media/pictures/cyd.png)
-![Bruce on CYD with NM-RF-HAT](./media/pictures/bruce-cyd.png)
-
-Other media can be [found here](./media/).
-
-## :clap: Acknowledgements
-
-- [@bmorcelli](https://github.com/bmorcelli) for new core and a bunch of new features, also porting to many devices!
-- [@IncursioHack](https://github.com/IncursioHack) for adding RF and RFID modules features.
-- [@Luidiblu](https://github.com/Luidiblu) for logo and UI design assistance.
-- [@eadmaster](https://github.com/eadmaster) for adding a lot of features.
-- [@rennancockles](https://github.com/rennancockles) for a lot of RFID code, refactoring and others features.
-- [@7h30th3r0n3](https://github.com/7h30th3r0n3) refactoring and a lot of help with WiFi attacks.
-- [@Tawank](https://github.com/Tawank) refactoring interpreter among many other things
-- [@geo-tp](https://github.com/geo-tp) contributing with lots of PRs and Wire Tools code
-- @pablonymous RF functions to read RAW Data
-- [Smoochiee](https://github.com/smoochiee) for Bruce PCB design.
-- TH3_KR4K3N for Stick cplus extender PCB design.
-- Everyone who contributed in some way to the project, thanks :heart:
-
-Bruce also stands on the shoulders of other great open-source firmware projects,
-which inspired features and code across the project:
-
-- [ESP32Marauder](https://github.com/justcallmekoko/ESP32Marauder) by [@justcallmekoko](https://github.com/justcallmekoko) — WiFi/Bluetooth offensive toolkit.
-- [Launcher](https://github.com/bmorcelli/Launcher) by [@bmorcelli](https://github.com/bmorcelli) — the multi-app launcher/bootloader for the devices.
-- [Evil-M5Project](https://github.com/7h30th3r0n3/Evil-M5Project) by [@7h30th3r0n3](https://github.com/7h30th3r0n3) — WiFi attack suite for M5Stack.
-- [M5Stick-Nemo](https://github.com/n0xa/m5stick-nemo) by [@n0xa](https://github.com/n0xa) — multi-tool firmware for M5Stick devices.
-
-Bruce builds on many free-software libraries, and parts of the RF and NFC/RFID
-modules are derived from other projects. See [THIRD_PARTY.md](./THIRD_PARTY.md)
-for third-party attribution and copyleft-compliance details.
-
-## :construction: Disclaimer
-
-Bruce is a tool for cyber offensive and red team operations, distributed under the terms of the Affero General Public License (AGPL). It is intended for legal and authorized security testing purposes only. Use of this software for any malicious or unauthorized activities is strictly prohibited. By downloading, installing, or using Bruce, you agree to comply with all applicable laws and regulations. This software is provided free of charge, and we do not accept payments for copies or modifications. The developers of Bruce assume no liability for any misuse of the software. Use at your own risk.
+Unofficial patch. Not endorsed by the Bruce maintainers.

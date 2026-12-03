@@ -108,14 +108,16 @@ Full details: [ADV-3IN1.md](ADV-3IN1.md) (failure analysis, design) and [FLASH.m
 
 ## Status — what is and is not proven
 
-Verified on real hardware: boot, keyboard, SD card, CC1101 detection and its analyzers, NRF24
-Spectrum / Jammer / MouseJack, and switching between modules without rebooting.
+Verified on real hardware, on the module itself: **all three radios work** — CC1101 detection and
+its analyzers, NRF24 Spectrum / Jammer / MouseJack, and **LoRa**. Boot, keyboard, SD card, and
+switching from one radio to another without rebooting are verified as well.
 
 Verified off-hardware: the arbiter logic has host unit tests (352 assertions, clean under
 ThreadSanitizer and AddressSanitizer/UBSan), and the firmware boots in
 [emucard-adv](https://github.com/emu-commits/emucard-adv) to the main menu.
 
-**Not verified: the LoRa part of the module.** It is untested, on hardware and in emulation.
+The emulator validates startup only: no CC1101, nRF24 or LoRa is emulated there. The radio results
+above come from physical hardware, not from a simulation.
 
 ## License
 

@@ -168,5 +168,8 @@ is affected.
 | Boot | emucard-adv, unchanged and patched firmware | reaches main menu, TCA8418 found |
 | Patch application | `git apply --whitespace=error` on `1603cf3c` | clean |
 | Hardware | physical Cardputer ADV | boot, keyboard, SD, CC1101 analyzers, NRF24 functions |
+| Hardware | physical Cardputer ADV | **LoRa — works** |
 
-**Not verified: LoRa.** No hardware test, no emulation of the radio.
+Every radio on the module has now been exercised on real hardware. The emulator was used for
+startup regressions only; it emulates no radio at all, so none of the radio results above come
+from a simulation.

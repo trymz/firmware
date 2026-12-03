@@ -87,6 +87,22 @@ Real output from the device:
 [nrf] begin ok, isChipConnected=1 CS=9 CE=8
 ```
 
+## Independent build check
+
+This branch was compiled by **Bruce's own CI**, on a clean runner, with no local state: all board
+jobs ran, `Build m5stack-cardputer` passed (`Run Compile: success`), and the 76 other boards
+compiled too — so the patch is confirmed not to break any other target.
+
+<https://github.com/trymz/firmware/actions/runs/47182934779>
+
+One job failed in that run — `Update Placeholders`, the step that rewrites release notes; it needs
+the upstream repository's secrets and is meaningless on a fork.
+
+Because that workflow also publishes a release for every tag (rewriting its title and assets), this
+fork no longer triggers it on tags. To re-run the full compile check after an update, use
+**Actions → Build and Push Releases → Run workflow** on this branch: it compiles every board and
+leaves releases untouched.
+
 ## Quick start
 
 ```sh

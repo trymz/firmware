@@ -105,6 +105,27 @@ static inline uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
     // return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
 }
 
+// 256-entry palette built once: the render loop used to do three PROGMEM reads and
+// a shift combo per pixel, 28 k times per frame.
+static uint16_t spectrumColorLut[256];
+static bool spectrumLutReady = false;
+
+static void initSpectrumColorLut() {
+    if (spectrumLutReady) return;
+    for (int v = 0; v < 256; v++) {
+        spectrumColorLut[v] = rgb565(
+            pgm_read_byte(&ImageData[v * 3 + 0]),
+            pgm_read_byte(&ImageData[v * 3 + 1]),
+            pgm_read_byte(&ImageData[v * 3 + 2])
+        );
+    }
+    spectrumLutReady = true;
+}
+
+// Rows pushed per tft.pushImage() when no full-frame buffer fits. 230 px * 16 rows
+// * 2 B = 7.4 kB, and the fallback halves that down to a single row (460 B).
+#define SPECTRUM_BAND_ROWS_MAX 16
+
 bool deinitMicroPhone() {
     // Disable codec, if exists
     _setup_codec_mic(false);
@@ -215,19 +236,41 @@ void mic_test_one_task() {
     const int displayX = MARGIN_X;
     const int displayY = MARGIN_Y;
 
-    // Alloc framebuffer
-    uint16_t *frameBuffer;
-    if (psramFound()) frameBuffer = (uint16_t *)ps_malloc(displayWidth * displayHeight * sizeof(uint16_t));
-    else {
+    // A full frame is ~58 kB at 230x125: only PSRAM (or a board with a big enough
+    // contiguous heap) can hold it. Everywhere else the picture is pushed in bands,
+    // so the spectrum keeps working on PSRAM-less boards such as the Cardputer ADV
+    // instead of dying on a 58 kB malloc it can never satisfy.
+    initSpectrumColorLut();
+    const size_t frameBytes = (size_t)displayWidth * (size_t)displayHeight * sizeof(uint16_t);
+
+    uint16_t *frameBuffer = nullptr;
+    if (psramFound()) {
+        frameBuffer = (uint16_t *)ps_malloc(frameBytes);
+    } else if (ESP.getMaxAllocHeap() > frameBytes + 16384) {
         closeSdCard();
-        frameBuffer = (uint16_t *)malloc(displayWidth * displayHeight * sizeof(uint16_t));
+        frameBuffer = (uint16_t *)malloc(frameBytes);
     }
 
-    if (!frameBuffer) {
-        Serial.println("Error alloc drawing frameBuffer, exiting");
-        displayError("Not Enough RAM", true);
-        return;
+    int bandRows = SPECTRUM_BAND_ROWS_MAX;
+    uint16_t *bandBuffer = nullptr;
+    if (frameBuffer == nullptr) {
+        while (bandRows >= 1) {
+            bandBuffer = (uint16_t *)malloc((size_t)displayWidth * bandRows * sizeof(uint16_t));
+            if (bandBuffer != nullptr) break;
+            bandRows /= 2;
+        }
+        if (bandBuffer == nullptr) {
+            Serial.println("Error alloc spectrum buffers, exiting");
+            displayError("Not Enough RAM", true);
+            return;
+        }
     }
+    Serial.printf(
+        "[mic] spectrum: %s, %d rows, %u B\n",
+        frameBuffer != nullptr ? "full-frame" : "banded",
+        frameBuffer != nullptr ? displayHeight : bandRows,
+        (unsigned)(frameBuffer != nullptr ? frameBytes : (size_t)displayWidth * bandRows * sizeof(uint16_t))
+    );
 
     // Border around the spectrogram
     tft.drawRect(displayX - 2, displayY - 2, displayWidth + 4, displayHeight + 4, bruceConfig.priColor);
@@ -257,26 +300,37 @@ void mic_test_one_task() {
         fft_destroy(plan);
 
         // ===== RENDER WITH SCALING =====
-        for (int y = 0; y < displayHeight; y++) {
-            // Original spectrum y-display y-map
-            int srcY = (y * SPECTRUM_HEIGHT) / displayHeight;
+        if (frameBuffer != nullptr) {
+            for (int y = 0; y < displayHeight; y++) {
+                // Original spectrum y-display y-map
+                int srcY = (y * SPECTRUM_HEIGHT) / displayHeight;
 
-            for (int x = 0; x < displayWidth; x++) {
-                // Original spectrum display x-map
-                int srcX = (x * SPECTRUM_WIDTH) / displayWidth;
-                int index = (srcX + posData) % HISTORY_LEN;
+                for (int x = 0; x < displayWidth; x++) {
+                    // Original spectrum display x-map
+                    int srcX = (x * SPECTRUM_WIDTH) / displayWidth;
+                    int index = (srcX + posData) % HISTORY_LEN;
 
-                uint8_t val = fftHistory[index * SPECTRUM_HEIGHT + srcY];
-                uint16_t color = rgb565(
-                    pgm_read_byte(&ImageData[val * 3 + 0]),
-                    pgm_read_byte(&ImageData[val * 3 + 1]),
-                    pgm_read_byte(&ImageData[val * 3 + 2])
-                );
-                frameBuffer[y * displayWidth + x] = color;
+                    uint8_t val = fftHistory[index * SPECTRUM_HEIGHT + srcY];
+                    frameBuffer[y * displayWidth + x] = spectrumColorLut[val];
+                }
+            }
+            tft.pushImage(displayX, displayY, displayWidth, displayHeight, frameBuffer);
+        } else {
+            for (int y0 = 0; y0 < displayHeight; y0 += bandRows) {
+                int rows = displayHeight - y0;
+                if (rows > bandRows) rows = bandRows;
+                for (int y = 0; y < rows; y++) {
+                    int srcY = ((y0 + y) * SPECTRUM_HEIGHT) / displayHeight;
+                    for (int x = 0; x < displayWidth; x++) {
+                        int srcX = (x * SPECTRUM_WIDTH) / displayWidth;
+                        int index = (srcX + posData) % HISTORY_LEN;
+                        uint8_t val = fftHistory[index * SPECTRUM_HEIGHT + srcY];
+                        bandBuffer[y * displayWidth + x] = spectrumColorLut[val];
+                    }
+                }
+                tft.pushImage(displayX, displayY + y0, displayWidth, rows, bandBuffer);
             }
         }
-
-        tft.pushImage(displayX, displayY, displayWidth, displayHeight, frameBuffer);
         wakeUpScreen();
         if (check(SelPress) || check(EscPress)) break;
         vTaskDelay(pdMS_TO_TICKS(1));
@@ -284,6 +338,7 @@ void mic_test_one_task() {
     i2s_channel_disable(i2s_chan);
 
     free(frameBuffer);
+    free(bandBuffer);
 }
 
 bool isGPIOOutput(gpio_num_t gpio) {

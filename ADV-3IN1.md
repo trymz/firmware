@@ -173,3 +173,86 @@ is affected.
 Every radio on the module has now been exercised on real hardware. The emulator was used for
 startup regressions only; it emulates no radio at all, so none of the radio results above come
 from a simulation.
+
+---
+
+## 7. RAM — what this board has, and what it does not
+
+The Cardputer ADV is built on the **Stamp-S3A**, whose MCU is an **ESP32-S3FN8**: 8 MB of QSPI
+flash and **no PSRAM** ([M5Stack specification](https://docs.m5stack.com/en/core/Cardputer-Adv)).
+The firmware says so at every boot:
+
+```
+[PSRAM] init=0 found=0 total=0 free=0 | internal free=... largest=...
+```
+
+and therefore:
+
+```
+PSRAM: not present on this board,
+RAM: [Free: 47440, max alloc: 27636]
+```
+
+`max alloc` — the largest **contiguous** block — is what decides whether a buffer can be allocated,
+not the free total. It is the origin of both failures seen in the console log.
+
+### 7.1 Microphone → Spectrum (fixed)
+
+`mic_test_one_task()` allocated a full 230×125 RGB565 frame: **57,500 B in one block**. That cannot
+be satisfied on this board, so the screen showed `Error alloc drawing frameBuffer` / `Not Enough
+RAM` and the spectrum never started.
+
+The renderer now pushes the picture in bands: a 16-row buffer (7,360 B), halved on allocation
+failure down to a single row (460 B). Boards with PSRAM keep the full-frame path. The banded output
+is **byte-identical** to the old renderer — a host test compares both over 4 panel sizes × 5 band
+heights × 201 scroll positions (171,201,750 pixels, all equal).
+
+### 7.2 JavaScript interpreter (a hardware limit, with numbers)
+
+`SyntaxError: not enough memory` at a line of `App Store.js` or `calculator_t-embed.js` is the
+JavaScript arena running out. mquickjs reports an exhausted arena as a syntax error at whatever
+line the parser had reached, which reads like a bug in the script.
+
+Two measurements, kept separate because they do not carry the same weight:
+
+**On this board (32-bit Xtensa, the real target).** The device log shows `browser_bruce.js` running
+with a 19,444 B arena, and `App Store.js` failing with the same arena. The big script is out of
+reach for certain, whatever the exact byte count.
+
+**On a 64-bit host build of the same engine** (the project's own mquickjs, stock stdlib, scripts from
+`sd_files/interpreter/`):
+
+| Script | Size | Fails at arena | Runs from |
+|---|---|---|---|
+| `browser_bruce.js` | 5,328 B | 14,336 B | 16,384 B |
+| `calculator_t-embed.js` | 9,245 B | 23,552 B | 24,064 B |
+
+These are an **upper bound** for the firmware: on a 64-bit host a `JSValue` is 8 bytes, on the
+32-bit ESP32-S3 it is 4 (`mquickjs.h` only defines `JS_PTR64` when `INTPTR_MAX >= INT64_MAX`). So
+the true 32-bit cost is lower by an amount this host VM cannot measure here — `calculator_t-embed.js`
+is borderline, not proven impossible.
+
+What is certain is the arena cap: `largest block − 8,192 B`, i.e. **19,444 B** at best on this board
+(27,636 B largest). The interpreter prints it now:
+
+```
+[js] arena=19444 B script=9245 B free=47440 largest=27636 psram=0
+```
+
+If a script fails, the engine says *"Not enough RAM for this script — This board has no PSRAM. Use a
+smaller script."* instead of a fake syntax error at a line number. Running a borderline script right
+after a reboot, when the heap is least fragmented, gives it the largest arena the board can offer.
+
+### 7.3 Console noise removed
+
+* `UART pins not configured` — printed by `nrf_setMode()` whenever no UART pins are set, which is
+  the normal case for an SPI nRF24. It is now a debug-level message.
+* `Warning: SX1262 selected but BUSY pin is not configured` — the 3-in-1 module does not route the
+  SX1262 BUSY line. RadioLib then waits a fixed 50 ms per SPI command instead of polling the pin.
+  The message now says exactly that instead of sounding like a fault.
+
+### 7.4 What did not change
+
+No feature was disabled, no library version was touched, and the pin arbiter is untouched. The
+`memory_type` build option already matched the hardware (`qio_qspi`, no PSRAM chip); the board is
+simply not PSRAM-equipped.

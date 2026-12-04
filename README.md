@@ -135,6 +135,20 @@ ThreadSanitizer and AddressSanitizer/UBSan), and the firmware boots in
 The emulator validates startup only: no CC1101, nRF24 or LoRa is emulated there. The radio results
 above come from physical hardware, not from a simulation.
 
+## RAM on this board
+
+The Cardputer ADV has **no PSRAM** (ESP32-S3FN8: 8 MB flash, no PSRAM chip). Two consequences,
+measured rather than guessed:
+
+* the microphone spectrum used to abort on a 57 KB single allocation — it now renders in bands and
+  works;
+* the JavaScript interpreter runs small scripts but not large ones: `browser_bruce.js` ran on the
+  device with a 19 KB arena, the App Store script did not. `calculator_t-embed.js` is borderline —
+  its 24 KB figure is a 64-bit host measurement and this board caps the arena near 19 KB. The
+  engine now says so explicitly instead of printing a fake syntax error.
+
+Numbers and method: [ADV-3IN1.md](ADV-3IN1.md#7-ram--what-this-board-has-and-what-it-does-not).
+
 ## License
 
 Bruce is distributed under the **GNU Affero General Public License v3.0**, and so is this branch.

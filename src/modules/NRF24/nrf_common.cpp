@@ -149,7 +149,9 @@ NRF24_MODE nrf_setMode() {
         nrfUART = false;
     }
     if (bruceConfigPins.uart_bus.checkConflict(GPIO_NUM_NC)) {
-        Serial.println("UART pins not configured");
+        // Not an error: an SPI nRF24 needs no UART pins at all. Logging it on the user
+        // console made every SPI NRF24 session look broken.
+        log_d("NRF24: no UART pins configured (SPI mode only)");
         nrfUART = false;
     }
     if (nrfSPI && nrfUART) {

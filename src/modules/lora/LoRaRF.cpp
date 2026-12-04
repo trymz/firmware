@@ -134,7 +134,9 @@ bool startLoraRadio(float bandMHz) {
     clearLoraRadio();
     const int busyPin = (loraRadioVariant == LoRaRadioVariant::SX1262) ? getLoraBusyPin() : GPIO_NUM_NC;
     if (loraRadioVariant == LoRaRadioVariant::SX1262 && busyPin == GPIO_NUM_NC) {
-        Serial.println("Warning: SX1262 selected but BUSY pin is not configured");
+        // The 3-in-1 module does not route the SX1262 BUSY line. RadioLib then waits a
+        // fixed 50 ms per SPI command instead of polling the pin: slower, still correct.
+        Serial.println("[lora] SX1262: no BUSY pin, RadioLib uses a 50 ms delay per SPI command");
     }
     loraModule = new Module(getLoraCsPin(), irqPin, getLoraResetPin(), busyPin, *loraSpi);
 

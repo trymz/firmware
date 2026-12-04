@@ -327,6 +327,18 @@ String formatTimeDecimal(uint32_t totalMillis) {
 }
 
 void printMemoryUsage(const char *msg) {
+    if (!psramFound()) {
+        // Saying "PSRAM free: 0" reads like a leak; on boards without the chip it is
+        // simply absent (Cardputer ADV: ESP32-S3FN8, 8 MB flash, no PSRAM).
+        Serial.printf(
+            "%s:\nPSRAM: not present on this board,\nRAM: [Free: %lu, "
+            "max alloc: %lu]\n\n",
+            msg,
+            ESP.getFreeHeap(),
+            ESP.getMaxAllocHeap()
+        );
+        return;
+    }
     Serial.printf(
         "%s:\nPSRAM: [Free: %lu, max alloc: %lu],\nRAM: [Free: %lu, "
         "max alloc: %lu]\n\n",

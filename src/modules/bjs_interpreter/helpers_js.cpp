@@ -29,7 +29,18 @@ void js_fatal_error_handler(JSContext *ctx) {
     obj = JS_GetException(ctx);
 
     JSValue jsvMessage = JS_GetPropertyStr(ctx, obj, "message");
-    if (strcmp(JS_ToCString(ctx, jsvMessage, &sb), "Script exited") == 0) { return; }
+    const char *jsMessage = JS_ToCString(ctx, jsvMessage, &sb);
+    if (jsMessage != nullptr && strcmp(jsMessage, "Script exited") == 0) { return; }
+
+    // An exhausted arena surfaces as SyntaxError("not enough memory") on whatever line
+    // the parser happened to reach, which reads like a script bug. On a board without
+    // PSRAM that message is the hardware limit talking, so replace it with something
+    // the user can act on instead of a fake line number.
+    if (jsMessage != nullptr &&
+        (strstr(jsMessage, "not enough memory") != nullptr || strstr(jsMessage, "out of memory") != nullptr)) {
+        print_errorMessage("Not enough RAM for this script", "This board has no PSRAM.\nUse a smaller script.");
+        return;
+    }
 
     tft.fillScreen(bruceConfig.bgColor);
     tft.setTextSize(FM);

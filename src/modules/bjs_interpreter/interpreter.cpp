@@ -67,6 +67,18 @@ void interpreterHandler(void *pvParameters) {
         max_alloc,
         psramAvailable ? "yes" : "no"
     );
+    // Always visible on the console: when a script dies with "not enough memory" this
+    // is the number that explains it. On a PSRAM-less board (Cardputer ADV) the arena
+    // is capped by the largest internal block, not by the script.
+    Serial.printf(
+        "[js] arena=%u B script=%u B free=%u largest=%u psram=%d\n",
+        (unsigned)mem_size,
+        (unsigned)scriptSize,
+        (unsigned)ESP.getFreeHeap(),
+        (unsigned)ESP.getMaxAllocHeap(),
+        psramAvailable ? 1 : 0
+    );
+    Serial.flush();
     if (mem_size < 2000) {
         print_errorMessage("Failed to allocate memory for JS engine, try restarting the device");
         stopInterpreterTask();
